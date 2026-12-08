@@ -45,12 +45,17 @@
 .PARAMETER Force
   With -Apply: continue even if a Claude process is running (not recommended).
 
+.PARAMETER AllAccounts
+  Sync every direction at once: each account that holds sessions receives the ones it lacks from the others.
+  Needs no sign-in switching; the active account does not matter.
+
 .PARAMETER DataRoot
   The app's data folder (the one that contains claude-code-sessions and config.json). Default: auto-detect.
 #>
 [CmdletBinding()]
 param(
   [string]$DataRoot,
+  [switch]$AllAccounts,
   [switch]$OneClick,
   [switch]$Undo,
   [switch]$Yes,
@@ -239,15 +244,19 @@ function Invoke-Main {
     Write-Host ('  {0}  sessions={1}  last={2}' -f $a.Name, $mine.Count, $last)
   }
 
-  # ---- target account ---------------------------------------------------------------------------------------
+  # ---- target account(s) ------------------------------------------------------------------------------------
   $how = ''
   $wanted = $TargetAccount
-  if ($wanted) { $how = '(from -TargetAccount)' }
+  if ($AllAccounts) {
+    $targetAccts = @($accountDirs | Where-Object { $n = $_.Name; @($sessions | Where-Object { $_.Account -eq $n }).Count -gt 0 })
+    if ($targetAccts.Count -lt 2) { Write-Host 'Fewer than two accounts hold sessions - nothing to sync between.'; return }
+  } elseif ($wanted) { $how = '(from -TargetAccount)' }
   else {
     $wanted = Get-ActiveAccountId
     if ($wanted) { $how = '(active account, from the app config)' }
   }
-  if ($wanted) {
+  if ($AllAccounts) { }
+  elseif ($wanted) {
     $hit = @($accountDirs | Where-Object { $_.Name -like "$wanted*" })
     if ($hit.Count -ne 1) { throw "Account '$wanted' has no session folder yet (matched $($hit.Count)). Open the Code tab once in the app with that account, then run again." }
     $targetAcct = $hit[0]
@@ -258,40 +267,42 @@ function Invoke-Main {
     $targetAcct = $accountDirs | Where-Object { $_.Name -eq $newest.Account }
     $how = '(GUESSED from newest session - verify!)'
   }
-  $targetDir = Select-OrgDir $targetAcct $TargetOrg
-  Write-Host ''
-  Write-Host ('Target: {0}\{1}  {2}' -f $targetAcct.Name, (Split-Path $targetDir -Leaf), $how)
+  if (-not $AllAccounts) { $targetAccts = @($targetAcct) }
 
   # ---- plan -------------------------------------------------------------------------------------------------
-  $have = @{}
-  foreach ($s in ($sessions | Where-Object { $_.Account -eq $targetAcct.Name })) { $have[$s.Name] = $true }
-
   $transcripts = @{}
   foreach ($d in (Get-ChildItem -LiteralPath $projectsRoot -Directory)) {
     foreach ($f in (Get-ChildItem -LiteralPath $d.FullName -Filter '*.jsonl' -File)) { $transcripts[$f.BaseName] = $f.FullName }
   }
 
-  $sources = @($sessions | Where-Object { $_.Account -ne $targetAcct.Name })
-  if ($SourceAccount) {
-    $sources = @($sources | Where-Object { $acc = $_.Account; @($SourceAccount | Where-Object { $acc -like "$_*" }).Count -gt 0 })
+  function Get-PlanFor($acct) {
+    $dir = Select-OrgDir $acct $TargetOrg
+    Write-Host ('Target: {0}\{1}  {2}' -f $acct.Name, (Split-Path $dir -Leaf), $how)
+    $have = @{}
+    foreach ($s in ($sessions | Where-Object { $_.Account -eq $acct.Name })) { $have[$s.Name] = $true }
+    $sources = @($sessions | Where-Object { $_.Account -ne $acct.Name })
+    if ($SourceAccount) {
+      $sources = @($sources | Where-Object { $acc = $_.Account; @($SourceAccount | Where-Object { $acc -like "$_*" }).Count -gt 0 })
+    }
+    foreach ($s in $sources) {
+      $j = Get-Content -LiteralPath $s.File.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+      $status = 'COPY'
+      if ($have.ContainsKey($s.Name)) { $status = 'SKIP (already in target)' }
+      elseif (-not $j.cliSessionId -or -not $transcripts.ContainsKey([string]$j.cliSessionId)) { $status = 'SKIP (transcript missing)' }
+      [pscustomobject]@{
+        Status = $status; Title = $j.title; Cwd = $j.cwd
+        CwdExists = (Test-Path -LiteralPath ([string]$j.cwd)); From = $s.Account.Substring(0, 8); To = $acct.Name.Substring(0, 8)
+        Src = $s.File.FullName; Dest = (Join-Path $dir $s.Name)
+      }
+    }
   }
 
-  $plan = @(foreach ($s in $sources) {
-    $j = Get-Content -LiteralPath $s.File.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-    $status = 'COPY'
-    if ($have.ContainsKey($s.Name)) { $status = 'SKIP (already in target)' }
-    elseif (-not $j.cliSessionId -or -not $transcripts.ContainsKey([string]$j.cliSessionId)) { $status = 'SKIP (transcript missing)' }
-    [pscustomobject]@{
-      Status = $status; Title = $j.title; Cwd = $j.cwd
-      CwdExists = (Test-Path -LiteralPath ([string]$j.cwd)); From = $s.Account.Substring(0, 8)
-      Src = $s.File.FullName; Dest = (Join-Path $targetDir $s.Name)
-    }
-  })
-
   Write-Host ''
+  $plan = @(foreach ($a in $targetAccts) { Get-PlanFor $a })
   if ($plan.Count -eq 0) { Write-Host 'Nothing to do: no sessions in other accounts.'; return }
-  ($plan | Select-Object Status, Title, Cwd, CwdExists, From | Format-Table -AutoSize | Out-String -Width 220) | Write-Host
-  $todo = @($plan | Where-Object { $_.Status -eq 'COPY' })
+  ($plan | Select-Object Status, Title, Cwd, CwdExists, From, To | Format-Table -AutoSize | Out-String -Width 240) | Write-Host
+  # one account's session can be offered by several sources: copy each destination once
+  $todo = @($plan | Where-Object { $_.Status -eq 'COPY' } | Sort-Object Dest -Unique)
   Write-Host ('{0} to copy, {1} skipped.' -f $todo.Count, ($plan.Count - $todo.Count))
 
   if (-not $Apply -and -not $OneClick) {

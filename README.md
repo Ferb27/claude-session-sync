@@ -24,6 +24,8 @@ This tool copies the `local_*.json` index files from your other accounts into th
 
 Switch accounts again later? Repeat the same steps. Sessions that are already there are skipped, and if nothing is new the app is not closed.
 
+**Two or more accounts, no switching:** double-click `Sync-All-Accounts.bat` instead. In one run, every account that has sessions receives the ones it lacks from the others, whichever account is signed in. Use it after you create sessions on either account.
+
 **Undo:** double-click `Undo-Sync-Claude-Sessions.bat`. It removes only the files the last run copied.
 
 Preview without changing anything (the app can stay open):
@@ -32,7 +34,7 @@ Preview without changing anything (the app can stay open):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\sync-claude-sessions.ps1
 ```
 
-Other options (`-TargetAccount`, `-SourceAccount`, `-DataRoot`, `-BackupDir`, `-BackupOnly`, `-Apply`) are described at the top of the script.
+Other options (`-AllAccounts`, `-TargetAccount`, `-SourceAccount`, `-DataRoot`, `-BackupDir`, `-BackupOnly`, `-Apply`) are described at the top of the script.
 
 ## How it picks the account
 
