@@ -9,7 +9,10 @@
   sidebar looks empty even though nothing was lost.
 
   This script copies those local_*.json index files from the other accounts into the active account.
-  It only ADDS files: nothing is edited or deleted, files that already exist are skipped.
+  Per session:  not in the target -> copied;  in both, same transcript, newer elsewhere -> the target's entry is
+  refreshed (its archived state is kept);  in both but continued separately -> the target keeps its own version and
+  the other one is added as an extra entry titled "[<account>] ...";  deleted in the target -> left deleted.
+  Transcripts are never touched, and -Undo restores every refreshed entry.
   Default mode is a dry run. The active account is read from the app's config (lastKnownAccountUuid).
 
   ONE CLICK:  double-click  Sync-Claude-Sessions.bat   (runs with -OneClick)
@@ -19,7 +22,7 @@
   Whole flow: show plan, ask Y/N, close the Claude desktop app, back up, copy, reopen the app.
 
 .PARAMETER Undo
-  Remove the session files copied by the most recent run (from logs\copied-*.log).
+  Remove the session files added by the most recent run (from logs\copied-*.log) and restore the ones it refreshed.
 
 .PARAMETER Yes
   Do not ask for confirmation (with -OneClick / -Undo).
@@ -216,23 +219,38 @@ function Invoke-Main {
     $files = @(Get-Content -LiteralPath $last.FullName -Encoding UTF8 | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
     $files = @($files | Where-Object { $_.StartsWith($sessionsRoot, [StringComparison]::OrdinalIgnoreCase) -and (Split-Path $_ -Leaf) -like 'local_*.json' })
     Write-Host ('Undo the sync from log ' + $last.Name + ':')
-    foreach ($f in $files) { Write-Host ('  remove ' + $f) }
+    $oldDir = Join-Path $logDir ($last.BaseName -replace '^copied-', 'replaced-')
+    foreach ($f in $files) {
+      $verb = 'remove '; if (Test-Path -LiteralPath (Join-Path $oldDir $f.Substring($sessionsRoot.Length))) { $verb = 'restore' }
+      Write-Host ('  ' + $verb + ' ' + $f)
+    }
     if ($files.Count -eq 0) { Write-Host '  (those files are already gone)'; Rename-Item -LiteralPath $last.FullName -NewName ($last.Name + '.undone'); return }
-    if (-not (Confirm-OrExit 'Type Y and press Enter to remove them (the Claude desktop app will be closed and reopened)')) { Write-Host 'Cancelled. Nothing was changed.'; return }
+    if (-not (Confirm-OrExit 'Type Y and press Enter to undo them (the Claude desktop app will be closed and reopened)')) { Write-Host 'Cancelled. Nothing was changed.'; return }
     if (Test-InsideClaude) { throw 'Run this by double-clicking the .bat file in File Explorer, not from inside the Claude app.' }
     $wasRunning = Stop-ClaudeDesktop
-    foreach ($f in $files) { Remove-Item -LiteralPath $f }
+    foreach ($f in $files) {
+      $old = Join-Path $oldDir $f.Substring($sessionsRoot.Length)
+      if (Test-Path -LiteralPath $old) { Copy-Item -LiteralPath $old -Destination $f -Force } else { Remove-Item -LiteralPath $f }
+    }
     Rename-Item -LiteralPath $last.FullName -NewName ($last.Name + '.undone')
-    Write-Host ('Removed {0} file(s).' -f $files.Count)
+    Write-Host ('Undid {0} file(s).' -f $files.Count)
     if ($wasRunning) { Restart-ClaudeDesktop 'Claude desktop reopened.' }
     return
   }
 
   # ---- inventory ------------------------------------------------------------------------------------------
-  $sessions = @(Get-ChildItem -LiteralPath $sessionsRoot -Recurse -File -Filter 'local_*.json' | ForEach-Object {
-    $parts = $_.FullName.Substring($sessionsRoot.Length).TrimStart('\').Split('\')
-    [pscustomobject]@{ File = $_; Account = $parts[0]; Org = $parts[1]; Name = $_.Name }
-  })
+  function Read-Sessions {
+    foreach ($f in (Get-ChildItem -LiteralPath $sessionsRoot -Recurse -File -Filter 'local_*.json')) {
+      try { $j = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }
+      catch { Write-Host ('WARNING: unreadable, ignored: ' + $f.FullName) -ForegroundColor Yellow; continue }
+      $parts = $f.FullName.Substring($sessionsRoot.Length).TrimStart('\').Split('\')
+      [pscustomobject]@{
+        File = $f; Account = $parts[0]; Org = $parts[1]; Name = $f.Name
+        Cli = [string]$j.cliSessionId; Activity = [long]$j.lastActivityAt; Title = [string]$j.title; Cwd = [string]$j.cwd
+      }
+    }
+  }
+  $sessions = @(Read-Sessions)
   $accountDirs = @(Get-ChildItem -LiteralPath $sessionsRoot -Directory)
 
   Write-Host ('Claude data: ' + $dataRoot)
@@ -270,40 +288,85 @@ function Invoke-Main {
   if (-not $AllAccounts) { $targetAccts = @($targetAcct) }
 
   # ---- plan -------------------------------------------------------------------------------------------------
-  $transcripts = @{}
-  foreach ($d in (Get-ChildItem -LiteralPath $projectsRoot -Directory)) {
-    foreach ($f in (Get-ChildItem -LiteralPath $d.FullName -Filter '*.jsonl' -File)) { $transcripts[$f.BaseName] = $f.FullName }
+  function Read-Transcripts {
+    $t = @{}
+    foreach ($d in (Get-ChildItem -LiteralPath $projectsRoot -Directory)) {
+      foreach ($f in (Get-ChildItem -LiteralPath $d.FullName -Filter '*.jsonl' -File)) { $t[$f.BaseName] = $true }
+    }
+    return $t
   }
+  $transcripts = Read-Transcripts
 
   function Get-PlanFor($acct) {
     $dir = Select-OrgDir $acct $TargetOrg
     Write-Host ('Target: {0}\{1}  {2}' -f $acct.Name, (Split-Path $dir -Leaf), $how)
-    $have = @{}
-    foreach ($s in ($sessions | Where-Object { $_.Account -eq $acct.Name })) { $have[$s.Name] = $true }
+    $have = @{}; $haveCli = @{}; $deleted = @{}
+    foreach ($s in ($sessions | Where-Object { $_.Account -eq $acct.Name })) {
+      $have[$s.Name] = @{ Cli = $s.Cli; Activity = $s.Activity; Path = $s.File.FullName }
+      if ($s.Cli) { $haveCli[$s.Cli] = $true }
+    }
+    # the app leaves  deleted_<id>  behind when the user deletes a session
+    foreach ($f in (Get-ChildItem -LiteralPath $acct.FullName -Recurse -File -Filter 'deleted_*')) { $deleted['local_' + $f.Name.Substring(8) + '.json'] = $true }
     $sources = @($sessions | Where-Object { $_.Account -ne $acct.Name })
     if ($SourceAccount) {
       $sources = @($sources | Where-Object { $acc = $_.Account; @($SourceAccount | Where-Object { $acc -like "$_*" }).Count -gt 0 })
     }
-    foreach ($s in $sources) {
-      $j = Get-Content -LiteralPath $s.File.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-      $status = 'COPY'
-      if ($have.ContainsKey($s.Name)) { $status = 'SKIP (already in target)' }
-      elseif (-not $j.cliSessionId -or -not $transcripts.ContainsKey([string]$j.cliSessionId)) { $status = 'SKIP (transcript missing)' }
+    # newest first, so when several accounts offer the same session the latest version is the one taken
+    foreach ($s in ($sources | Sort-Object Activity -Descending)) {
+      $action = ''; $dest = Join-Path $dir $s.Name; $mine = $have[$s.Name]
+      if (-not $s.Cli -or -not $transcripts.ContainsKey($s.Cli)) { $status = 'SKIP (transcript missing)' }
+      elseif ($mine -and $mine.Cli -eq $s.Cli) {
+        if ($s.Activity -gt $mine.Activity) { $status = $action = 'UPDATE'; $dest = $mine.Path }
+        else { $status = 'SKIP (up to date)' }
+      }
+      elseif ($haveCli.ContainsKey($s.Cli)) { $status = 'SKIP (up to date)' }
+      elseif ($deleted.ContainsKey($s.Name)) { $status = 'SKIP (deleted in target)' }
+      elseif ($mine) {
+        # continued separately in both accounts: named after its transcript, so a later run recognises it
+        $dest = Join-Path $dir ('local_' + $s.Cli + '.json')
+        if ($deleted.ContainsKey((Split-Path $dest -Leaf))) { $status = 'SKIP (deleted in target)' }
+        elseif (Test-Path -LiteralPath $dest) { $status = 'SKIP (name in use)' }
+        else { $status = 'COPY (other version)'; $action = 'BRANCH' }
+      }
+      else { $status = $action = 'COPY' }
+      if ($action) {
+        $haveCli[$s.Cli] = $true
+        if ($action -ne 'BRANCH') { $have[$s.Name] = @{ Cli = $s.Cli; Activity = $s.Activity; Path = $dest } }
+      }
       [pscustomobject]@{
-        Status = $status; Title = $j.title; Cwd = $j.cwd
-        CwdExists = (Test-Path -LiteralPath ([string]$j.cwd)); From = $s.Account.Substring(0, 8); To = $acct.Name.Substring(0, 8)
-        Src = $s.File.FullName; Dest = (Join-Path $dir $s.Name)
+        Status = $status; Title = $s.Title; Cwd = $s.Cwd
+        CwdExists = ($s.Cwd -and (Test-Path -LiteralPath $s.Cwd)); From = $s.Account.Substring(0, 8); To = $acct.Name.Substring(0, 8)
+        Src = $s.File.FullName; Dest = $dest; Action = $action
       }
     }
+  }
+
+  # what the target file should contain; edited as text so every other field stays byte-for-byte
+  function Get-NewContent($p) {
+    $raw = [IO.File]::ReadAllText($p.Src)
+    if ($p.Action -eq 'UPDATE') {
+      $arch = [bool]([IO.File]::ReadAllText($p.Dest) | ConvertFrom-Json).isArchived
+      if ([bool]($raw | ConvertFrom-Json).isArchived -ne $arch) {
+        $raw = ([regex]'("isArchived"\s*:\s*)(true|false)').Replace($raw, ('${1}' + "$arch".ToLower()), 1)
+      }
+      if ([bool]($raw | ConvertFrom-Json).isArchived -ne $arch) { throw "Could not keep the archived state of $($p.Dest)" }
+    } elseif ($p.Action -eq 'BRANCH') {
+      $newId = [IO.Path]::GetFileNameWithoutExtension($p.Dest)
+      $raw = $raw.Replace([IO.Path]::GetFileNameWithoutExtension($p.Src), $newId)
+      $raw = ([regex]'("title"\s*:\s*")').Replace($raw, ('${1}[' + $p.From + '] '), 1)
+      if (($raw | ConvertFrom-Json).sessionId -ne $newId) { throw "Could not build a separate entry from $($p.Src)" }
+    }
+    $null = $raw | ConvertFrom-Json   # must still parse
+    return $raw
   }
 
   Write-Host ''
   $plan = @(foreach ($a in $targetAccts) { Get-PlanFor $a })
   if ($plan.Count -eq 0) { Write-Host 'Nothing to do: no sessions in other accounts.'; return }
   ($plan | Select-Object Status, Title, Cwd, CwdExists, From, To | Format-Table -AutoSize | Out-String -Width 240) | Write-Host
-  # one account's session can be offered by several sources: copy each destination once
-  $todo = @($plan | Where-Object { $_.Status -eq 'COPY' } | Sort-Object Dest -Unique)
-  Write-Host ('{0} to copy, {1} skipped.' -f $todo.Count, ($plan.Count - $todo.Count))
+  $todo = @($plan | Where-Object { $_.Action })
+  $nUpd = @($todo | Where-Object { $_.Action -eq 'UPDATE' }).Count
+  Write-Host ('{0} to copy, {1} to update, {2} skipped.' -f ($todo.Count - $nUpd), $nUpd, ($plan.Count - $todo.Count))
 
   if (-not $Apply -and -not $OneClick) {
     Write-Host ''
@@ -332,16 +395,29 @@ function Invoke-Main {
 
   if ($backupDest) { Write-Host 'Backing up chats and session list ...'; Write-Host ('Backup written to: ' + (Backup-ClaudeData $backupDest)) }
 
+  if ($wasRunning) {
+    # the app may have saved sessions while the question was open or while closing: plan again from what is on disk now
+    Write-Host 'Checking again now that the app is closed ...'
+    $sessions = @(Read-Sessions); $transcripts = Read-Transcripts
+    $todo = @(foreach ($a in $targetAccts) { Get-PlanFor $a }) | Where-Object { $_.Action }
+    $todo = @($todo)
+  }
+
   New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-  $log = Join-Path $logDir ('copied-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+  $log = Join-Path $logDir "copied-$stamp.log"
   foreach ($p in $todo) {
-    Copy-Item -LiteralPath $p.Src -Destination $p.Dest
-    if (-not (Test-Path -LiteralPath $p.Dest)) { throw "Copy failed: $($p.Dest)" }
-    $null = Get-Content -LiteralPath $p.Dest -Raw -Encoding UTF8 | ConvertFrom-Json   # must still parse
+    $content = Get-NewContent $p
+    if ($p.Action -eq 'UPDATE') {
+      $old = Join-Path (Join-Path $logDir "replaced-$stamp") $p.Dest.Substring($sessionsRoot.Length)
+      New-Item -ItemType Directory -Force -Path (Split-Path $old) | Out-Null
+      Copy-Item -LiteralPath $p.Dest -Destination $old
+    }
     Add-Content -LiteralPath $log -Value $p.Dest -Encoding UTF8
+    [IO.File]::WriteAllText($p.Dest, $content)   # UTF-8 without BOM, like the app
   }
   Write-Host ''
-  Write-Host ('Copied {0} session file(s).' -f $todo.Count)
+  Write-Host ('Copied or updated {0} session file(s).' -f $todo.Count)
   if ($OneClick) {
     if ($wasRunning) { Restart-ClaudeDesktop 'Claude desktop reopened - the old sessions should now be in the sidebar.' }
     else { Write-Host 'Start Claude desktop - the old sessions should now be in the sidebar.' }
